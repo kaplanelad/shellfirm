@@ -1,5 +1,12 @@
 ## Unreleased
 
+## 0.4.3
+
+Bug fixes: home directory deletes through quoting or an inline script,
+piped confirmations to Terraform, loop lists read as commands, empty commands
+in `check`, every namespace of a multi-namespace delete, and an AI agent
+turning off the audit log.
+
 ### Added
 
 - **Piped confirmations to Terraform.** `yes | terraform apply`, `echo yes |
