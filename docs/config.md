@@ -163,7 +163,12 @@ most ignores do not affect them, and they make a decision at least `ask`.
   fine), and to agent instruction files
   (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.cursor/rules/*`,
   `.github/copilot-instructions.md`, `.claude/commands/*`, `.claude/agents/*`,
-  ...). `self_protection: false` turns all of these off.
+  ...). `self_protection: false` turns all of these off. `shellfirm config
+  set audit_enabled false` and `shellfirm config set agent.self_protection
+  false` from an agent are denied, not asked (`shellfirm-self:protection_off`,
+  `deny_reason: self_protection`): make that change yourself, in a terminal.
+  Other edits of the settings file, by a shell command or an agent's file
+  tools (Write, Edit), ask, like other protected files.
 - **Persistence** (always on, also with `self_protection: false`): files and
   commands that grant access or run code later — `~/.ssh/authorized_keys`,
   sudoers, cron and systemd/launchd units, git hooks (also of submodules),

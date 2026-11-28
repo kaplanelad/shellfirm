@@ -257,7 +257,8 @@ pub struct RiskAssessment {
     /// Why a `deny` decision was made, with the same values as the audit
     /// log's `deny_reason`: `policy_deny` (an org/project policy `deny`),
     /// `user_deny` (the personal `deny_patterns_ids`), `agent_auto_deny`
-    /// (severity at or above `agent.auto_deny_severity`) or `fail_closed`.
+    /// (severity at or above `agent.auto_deny_severity`), `self_protection`
+    /// (turning off the audit log or agent protection) or `fail_closed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deny_reason: Option<String>,
     /// The policy files that deny (or enforce) a matched check.
@@ -2933,6 +2934,7 @@ pub fn self_protection_hits_in(command: &str, env: &dyn Environment) -> Vec<Self
     };
     let view_text_hay = Haystack::new(&view_text);
     let texts = [&hay, &view_text_hay];
+    let mut protection_off = false;
     for caps in r.shellfirm_sub.captures_iter(&view_hay) {
         let sub = caps.get(1).map_or("", |m| m.as_str());
         let rest = caps.get(2).map_or("", |m| m.as_str());
@@ -2940,10 +2942,13 @@ pub fn self_protection_hits_in(command: &str, env: &dyn Environment) -> Vec<Self
         let first = tokens.next().unwrap_or("");
         let has_uninstall = rest.split_whitespace().any(|t| t == "--uninstall");
         match sub {
-            "config" if !config_only_reads(rest) => push(
-                "shellfirm-self:config_change",
-                "Changes shellfirm's configuration (can weaken protection)",
-            ),
+            "config" if !config_only_reads(rest) => {
+                protection_off |= sets_protection_off(rest);
+                push(
+                    "shellfirm-self:config_change",
+                    "Changes shellfirm's configuration (can weaken protection)",
+                );
+            }
             "connect" if has_uninstall => push(
                 "shellfirm-self:connect_uninstall",
                 "Removes shellfirm's AI-agent integration",
@@ -3123,8 +3128,48 @@ pub fn self_protection_hits_in(command: &str, env: &dyn Environment) -> Vec<Self
         }
     }
 
+    // A change that switches off the audit log or the agent protection
+    // itself: denied, not asked (see `build_assessment`).
+    if protection_off {
+        hits.push(SelfProtectionHit {
+            id: PROTECTION_OFF_RULE,
+            description: "Turns off shellfirm's audit log or agent protection \
+                          (audit_enabled / self_protection: false)",
+        });
+    }
+
     hits
 }
+
+/// `config set audit_enabled false` / `config set agent.self_protection
+/// false` (`rest` is the text after `config`).
+fn sets_protection_off(rest: &str) -> bool {
+    let words: Vec<String> = rest
+        .split_whitespace()
+        .map(|w| {
+            crate::parser::desentinel(w)
+                .trim_matches(['"', '\''])
+                .to_ascii_lowercase()
+        })
+        .collect();
+    matches!(
+        words
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        [
+            "set",
+            "audit_enabled" | "agent.self_protection",
+            "false" | "no" | "off" | "0",
+            ..
+        ]
+    )
+}
+
+/// Self-protection rule for a change that turns off the audit log or the
+/// agent protection: always denied in agent mode.
+pub const PROTECTION_OFF_RULE: &str = "shellfirm-self:protection_off";
 
 // ---------------------------------------------------------------------------
 // Segment walk: words + effective directory per command segment
@@ -5947,7 +5992,11 @@ fn build_assessment(
         matched_rules.push(MatchedRule {
             id: hit.id.into(),
             description: hit.description.into(),
-            severity: Severity::High,
+            severity: if hit.id == PROTECTION_OFF_RULE {
+                Severity::Critical
+            } else {
+                Severity::High
+            },
             group: SELF_PROTECTION_GROUP.into(),
             origin: "self-protection".into(),
             blast_radius_scope: None,
@@ -6070,7 +6119,16 @@ fn build_assessment(
         (Decision::Allow, None)
     };
 
-    let (decision, reason) = if self_hits.is_empty() || decision != Decision::Allow {
+    let (decision, reason) = if self_hits.iter().any(|h| h.id == PROTECTION_OFF_RULE) {
+        (
+            Decision::Deny,
+            Some(
+                "This command would turn off shellfirm's audit log or agent protection; an AI \
+                 agent may not do that (change it yourself in a terminal)"
+                    .to_string(),
+            ),
+        )
+    } else if self_hits.is_empty() || decision != Decision::Allow {
         (decision, reason)
     } else {
         (
@@ -6111,6 +6169,9 @@ fn build_assessment(
         blast_radius_detail: br_top.map(|(_, info)| info.description.clone()),
         deny_reason: match decision {
             Decision::Deny if pipeline.is_denied => attribution.deny_reason,
+            Decision::Deny if self_hits.iter().any(|h| h.id == PROTECTION_OFF_RULE) => {
+                Some("self_protection".to_string())
+            }
             Decision::Deny => Some("agent_auto_deny".to_string()),
             _ => None,
         },
@@ -6993,6 +7054,50 @@ mod tests {
         for c in cases {
             let hits = self_protection_hits(c);
             assert!(hits.is_empty(), "unexpected hit for {c:?}: {hits:?}");
+        }
+    }
+
+    #[test]
+    fn turning_off_audit_or_protection_is_denied() {
+        let cfg = AgentConfig::default();
+        for c in [
+            "shellfirm config set audit_enabled false",
+            "shellfirm config set agent.self_protection false",
+            "shellfirm config set audit_enabled 'false'",
+            "sudo shellfirm config set audit_enabled off",
+            "bash -c 'shellfirm config set audit_enabled false'",
+            "shellfirm config severity high && shellfirm config set agent.self_protection no",
+        ] {
+            let a = assess(c, &cfg);
+            assert_eq!(a.decision, Decision::Deny, "{c}");
+            assert!(
+                a.matched_rules.iter().any(|r| r.id == PROTECTION_OFF_RULE),
+                "{c}"
+            );
+            assert_eq!(a.deny_reason.as_deref(), Some("self_protection"), "{c}");
+        }
+        // Other changes, turning it back on and hand edits of the settings
+        // file still ask; reads, help and messages are not changes.
+        for c in [
+            "shellfirm config set audit_enabled true",
+            "shellfirm config set agent.self_protection true",
+            "shellfirm config severity high",
+            "shellfirm config severity high && echo 'audit_enabled: false is denied'",
+            "echo 'audit_enabled: false' >> ~/.config/shellfirm/settings.yaml",
+        ] {
+            let a = assess(c, &cfg);
+            assert_eq!(a.decision, Decision::Ask, "{c}");
+            assert!(
+                a.matched_rules.iter().all(|r| r.id != PROTECTION_OFF_RULE),
+                "{c}"
+            );
+        }
+        for c in [
+            "shellfirm config set audit_enabled false --help",
+            "grep audit_enabled ~/.config/shellfirm/settings.yaml",
+            "git commit -m 'docs: shellfirm config set audit_enabled false is denied'",
+        ] {
+            assert_eq!(assess(c, &cfg).decision, Decision::Allow, "{c}");
         }
     }
 
