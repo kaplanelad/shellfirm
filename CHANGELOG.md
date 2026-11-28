@@ -16,11 +16,12 @@
 
 ### Changed
 
-- **An agent cannot turn off the audit log or agent protection.** A shell
-  command from an agent that writes `audit_enabled: false` or
-  `agent.self_protection: false` into the settings is denied
+- **An agent cannot turn off the audit log or agent protection.**
+  `shellfirm config set audit_enabled false` and `shellfirm config set
+  agent.self_protection false` from an agent are denied
   (`shellfirm-self:protection_off`, `deny_reason: self_protection`) instead
-  of asking. Other setting changes, and turning them back on, still ask.
+  of asking. Other setting changes, turning them back on, and other edits
+  of the settings file still ask.
 - **Empty commands are errors.** `shellfirm check -c ""` (or only
   whitespace) is a usage error (exit 2), `--stdin` with `{"command": ""}` is
   an input error (exit 1, like empty stdin), and MCP `check_command` with an

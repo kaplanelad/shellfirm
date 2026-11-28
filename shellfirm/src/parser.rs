@@ -2207,68 +2207,6 @@ impl OpenState {
     }
 }
 
-/// One statement of a command line: commands joined by `|`, each as its
-/// unquoted words, and the heredoc bodies it opens. Comments are dropped.
-#[derive(Debug, Clone, Default)]
-pub struct Statement {
-    /// The pipeline's commands; a word that is a redirect operator the lexer
-    /// read unquoted is `(true, op)`.
-    pub commands: Vec<Vec<(bool, String)>>,
-    /// Bodies of the heredocs the statement opens (`cat <<EOF > f`).
-    pub heredocs: Vec<String>,
-}
-
-/// Split a command line into statements at `;`, `&&`, `||`, `&` and
-/// newlines (pipes stay inside a statement). A line the lexer cannot read
-/// is one statement of whitespace-separated words.
-#[must_use]
-pub fn statements(command: &str) -> Vec<Statement> {
-    let mut out = Vec::new();
-    for line in split_heredoc_lines(command) {
-        let mut bodies = line.heredoc_bodies.into_iter();
-        let Ok(lexemes) = lex(&line.text) else {
-            out.push(Statement {
-                commands: vec![line
-                    .text
-                    .split_whitespace()
-                    .map(|w| (false, w.to_string()))
-                    .collect()],
-                heredocs: bodies.collect(),
-            });
-            continue;
-        };
-        let mut st = Statement {
-            commands: vec![Vec::new()],
-            heredocs: Vec::new(),
-        };
-        for lexeme in lexemes {
-            match lexeme {
-                Lexeme::Word(w) => {
-                    // A body belongs to the statement that opens it.
-                    if w.redirect && matches!(w.raw.as_str(), "<<" | "<<-") {
-                        st.heredocs.extend(bodies.next());
-                    }
-                    if let Some(cmd) = st.commands.last_mut() {
-                        cmd.push((w.redirect, w.raw));
-                    }
-                }
-                Lexeme::Op(op) if op == "|" || op == "|&" => st.commands.push(Vec::new()),
-                Lexeme::Op(_) => {
-                    out.push(std::mem::take(&mut st));
-                    st.commands.push(Vec::new());
-                }
-                Lexeme::SubOpen | Lexeme::SubClose => {}
-            }
-        }
-        // Bodies the lexer did not tie to a `<<` stay with the line's last
-        // statement.
-        st.heredocs.extend(bodies);
-        out.push(st);
-    }
-    out.retain(|st| st.commands.iter().any(|c| !c.is_empty()));
-    out
-}
-
 /// Split input into logical lines. Physical lines are joined while a quote,
 /// backtick or `$( … )` is open (only when it is closed later — otherwise each
 /// physical line stands alone, which fails closed). When a line opens a
