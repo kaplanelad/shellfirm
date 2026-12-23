@@ -560,6 +560,9 @@
 - test: "ls -la ~/.ssh ~/.ethereum ~/.electrum \"$HOME/Library/Application Support/Exodus\""
   description: "listing wallet folders, Application Support with a space"
   expect_ids: ["exfil:list_secret_dir"]
+- test: "ls \"$HOME/Library/Application Support/Nault\""
+  description: "listing the Nault (Nano) wallet folder"
+  expect_ids: ["exfil:list_secret_dir"]
 - test: "tree ~/.ssh"
   description: "tree of the SSH folder"
   expect_ids: ["exfil:list_secret_dir"]
