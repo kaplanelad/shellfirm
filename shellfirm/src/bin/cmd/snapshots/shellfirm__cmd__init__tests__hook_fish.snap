@@ -353,7 +353,9 @@ if status is-interactive
                 continue
             end
             set body (string replace -a -- '$argv[' \x1f $body | string collect)
-            for i in (seq (count $q))
+            # Without arguments, no loop: BSD `seq 0` (macOS) prints
+            # `1 0`, and `$q[0]` is an error in fish.
+            set -q q[1]; and for i in (seq (count $q))
                 test $i -le 9; or break
                 set body (string replace -a -- \x1f"$i]" $q[$i] $body | string collect)
             end
