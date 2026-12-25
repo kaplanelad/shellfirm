@@ -1,5 +1,10 @@
 ## Unreleased
 
+## 0.4.4
+
+Bug fix for fish on macOS: functions and aliases called without arguments
+were not checked.
+
 - `exfil:list_secret_dir` also covers the Nault (Nano) wallet folder in `~/Library/Application Support`.
 - **fish on macOS: functions and aliases called without arguments are checked.**
   The hook printed `array indices start at 1, not 0` and did not read the
