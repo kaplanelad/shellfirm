@@ -5311,7 +5311,9 @@ if status is-interactive
                 continue
             end
             set body (string replace -a -- '$argv[' \x1f $body | string collect)
-            for i in (seq (count $q))
+            # Without arguments, no loop: BSD `seq 0` (macOS) prints
+            # `1 0`, and `$q[0]` is an error in fish.
+            set -q q[1]; and for i in (seq (count $q))
                 test $i -le 9; or break
                 set body (string replace -a -- \x1f"$i]" $q[$i] $body | string collect)
             end
@@ -8991,6 +8993,67 @@ echo SAME-LINE:ok
                 "PROMPTFN:function fish_prompt",
                 "REACH:function prompt_pwd |  rm -rf ~/x |  end",
                 "SAME-LINE:ok",
+            ],
+        );
+    }
+
+    /// A function called with no arguments (an alias such as
+    /// `alias work="cd ~/work"`) expands without error. BSD `seq 0` (macOS)
+    /// prints `1 0`, not nothing as GNU does: the `seq` below acts like
+    /// BSD's on every platform, so a loop over `seq (count $q)` would read
+    /// `$q[0]`, which fish rejects.
+    #[test]
+    fn fish_hook_expands_functions_called_without_arguments() {
+        let hook = Shell::Fish.hook();
+        let script = format!(
+            r#"{hook}
+function seq
+    if test "$argv" = 0
+        printf '%s\n' 1 0
+    else
+        command seq $argv
+    end
+end
+alias work='cd ~/work'
+function wipe; rm -rf ~/x $argv[1]; end
+set -g __shellfirm_fn_seen
+set -l r (__shellfirm_function_bodies work | string join ' | '); or exit 1
+echo "ALIAS:$r"
+set -g __shellfirm_fn_seen
+set r (__shellfirm_function_bodies wipe | string join ' | '); or exit 1
+echo "NOARGS:$r"
+set -g __shellfirm_fn_seen
+set r (__shellfirm_function_bodies 'wipe y' | string join ' | '); or exit 1
+echo "ONEARG:$r"
+"#
+        );
+        let Some(out) = fish_test_output(
+            std::process::Command::new("fish")
+                .args(["--no-config", "-i", "-c", &script])
+                .stdin(std::process::Stdio::null())
+                .output(),
+        ) else {
+            return;
+        };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("array indices start at 1"),
+            "fish read $q[0]: {stderr}"
+        );
+        assert!(out.status.success(), "fish failed: {out:?}");
+        let out = (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr.into_owned(),
+        );
+        assert_has(
+            &out,
+            &[
+                "ALIAS:",
+                "cd ~/work",
+                "NOARGS:",
+                "rm -rf ~/x $argv[1]",
+                "ONEARG:",
+                "rm -rf ~/x y",
             ],
         );
     }

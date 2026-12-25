@@ -1,6 +1,9 @@
 ## Unreleased
 
 - `exfil:list_secret_dir` also covers the Nault (Nano) wallet folder in `~/Library/Application Support`.
+- **fish on macOS: functions and aliases called without arguments are checked.**
+  The hook printed `array indices start at 1, not 0` and did not read the
+  function's body, so a risky command inside it was missed.
 
 ## 0.4.3
 
