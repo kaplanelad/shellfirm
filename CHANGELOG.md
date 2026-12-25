@@ -1,5 +1,7 @@
 ## Unreleased
 
+## 0.4.4
+
 - `exfil:list_secret_dir` also covers the Nault (Nano) wallet folder in `~/Library/Application Support`.
 
 ## 0.4.3
