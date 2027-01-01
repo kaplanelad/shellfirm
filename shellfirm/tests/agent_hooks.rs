@@ -307,6 +307,33 @@ fn shell_commands_get_each_agents_decision() {
 }
 
 #[test]
+fn a_command_word_or_substitution_built_by_the_shell_is_denied() {
+    let sb = sandbox();
+    for cmd in [
+        "rm -rf /",
+        "/usr/bin/r[m] -rf /",
+        "bash -c '/usr/bin/r[m] -rf /'",
+        "x=; ${x:-rm} -rf /",
+        "echo $((1+$(rm -rf /)))",
+        "mapfile -t a <<< 'rm'; ${a[0]} -rf /",
+        "a=(rm); ${a[0]} -rf /",
+    ] {
+        let payload = json!({
+            "tool_name": "Bash",
+            "tool_use_id": "t",
+            "tool_input": { "command": cmd },
+        });
+        let out = hook(&sb, "claude-code", &payload.to_string());
+        assert_eq!(
+            out.json()["hookSpecificOutput"]["permissionDecision"],
+            "deny",
+            "{cmd}: {}",
+            out.stdout
+        );
+    }
+}
+
+#[test]
 fn malformed_input_fails_closed_for_every_agent() {
     let sb = sandbox();
     for agent in AGENTS {
