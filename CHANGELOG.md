@@ -1,5 +1,7 @@
 ## Unreleased
 
+## 0.4.5
+
 Security fix: risky commands the shell builds from a glob, a parameter
 default, arithmetic or an array were not checked. Please upgrade.
 
