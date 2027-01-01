@@ -14,6 +14,15 @@ default, arithmetic or an array were not checked. Please upgrade.
 - **Unknown command names.** `$x -rf /`, where only the running shell knows
   `x`, is treated as a delete when its arguments force a recursive delete of
   an absolute, home or current directory path.
+- **Redirections before the command.** `>/dev/null rm -rf /` is read like
+  `rm -rf / >/dev/null`.
+- **The running shell by variable.** `$SHELL -c '…'`, `"$BASH" -c '…'` and
+  `curl … | $SHELL` are read as a shell.
+- **More ways to write or start a command.** Empty expansions inside a name
+  (`r${z}m`), namerefs, `read` into several names, array slices and `+=`,
+  quoted array subscripts, `source /dev/stdin`, `BASH_ENV`, `PS4`, a program
+  copied or linked to another name, and commands run by `sed`, `awk`, `tar`,
+  `ssh -o ProxyCommand` and inline Perl, Python or Node code.
 
 ## 0.4.4
 

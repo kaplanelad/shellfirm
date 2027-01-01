@@ -348,6 +348,10 @@ line before it runs and cannot see what a program does once started
   are not.
 - Encoded or downloaded text that is decoded and piped or passed straight
   into a shell or interpreter is not always followed.
+- A command hidden on purpose is not always recognised: a program copied to
+  another name with `cat`, a command assembled inside Python, Perl or awk
+  code, a shell function exported to another shell, or text that passes
+  through other programs before a shell reads it (`yes … | head -1 | sh`).
 - Sending secrets (keys, tokens, credential files) to another host with
   `curl`, `aws` or `gh` is not detected in general.
 - Reading a private key or credentials file is flagged (Medium), also with

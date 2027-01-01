@@ -1533,6 +1533,13 @@ fn executes_process_substitution(prefix: &str) -> bool {
     let Some((first, rest)) = words.split_first() else {
         return false;
     };
+    // `BASH_ENV=<(cmd) bash -c …`: the shell runs it first.
+    if words
+        .last()
+        .is_some_and(|w| matches!(*w, "BASH_ENV=" | "ENV="))
+    {
+        return true;
+    }
     let prog = program_name(first);
     (prog == "source" || prog == "." || SHELLS.contains(&prog.as_str()))
         && rest.iter().all(|w| w.starts_with('-'))
@@ -2067,7 +2074,8 @@ fn read_backtick(input: &str, open: usize) -> Option<(String, usize)> {
     let start = i;
     while i < len {
         if bytes[i] == b'`' {
-            return Some((input[start..i].to_string(), i + 1));
+            // Nested backticks are escaped: `` `echo \`cmd\`` ``.
+            return Some((input[start..i].replace("\\`", "`"), i + 1));
         }
         if bytes[i] == b'\\' {
             i += 2;
@@ -2499,7 +2507,7 @@ fn lex(line: &str) -> Result<Vec<Lexeme>, ()> {
                     // zsh `{ … } always { … }`: two groups in sequence.
                     lexemes.push(Lexeme::Op(";".to_string()));
                 } else if !raw.is_empty() || !closes {
-                    if cur_glob {
+                    if cur_glob || names_current_shell(&raw) {
                         globs.push(lexemes.len());
                     }
                     lexemes.push(Lexeme::Word(Word {
@@ -2881,6 +2889,76 @@ const GLOB_COMMANDS: &[&str] = &[
     "mkfs.xfs",
 ];
 
+/// Whether a command word is the running shell itself: `$SHELL`, `"$BASH"`,
+/// `$0`, `/proc/self/exe`.
+fn names_current_shell(word: &str) -> bool {
+    matches!(
+        word,
+        "$SHELL" | "${SHELL}" | "$BASH" | "${BASH}" | "$0" | "${0}"
+    ) || (word.starts_with("/proc/") && word.ends_with("/exe"))
+}
+
+/// Whether the checks know `name` as a program.
+fn is_known_program(name: &str) -> bool {
+    RISKY_INNER_COMMANDS.contains(&name)
+        || SHELLS.contains(&name)
+        || GLOB_COMMANDS.contains(&name)
+        || (PREFIX_WORDS.contains(&name) && name != "-")
+}
+
+/// Most spellings tried for one command word with unknown variables.
+const MAX_UNSET_READINGS: usize = 64;
+
+/// The known program a command word names when the unknown variables in it
+/// are empty: `r${z}m`, `r$()m`, `r$@m`. The quotes of `r"$z"m` are gone
+/// here (`r$zm`), so every length of an unbraced name is tried.
+fn program_with_unset_vars(
+    word: &str,
+    vars: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    if !word.contains('$') || word.len() > MAX_GLOB_LEN {
+        return None;
+    }
+    let base = word.rsplit('/').next().unwrap_or(word);
+    if base.starts_with('$') && !base.starts_with("${") {
+        return None;
+    }
+    let mut read = String::new();
+    let mut rest = base;
+    while let Some(pos) = rest.find('$') {
+        read.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        if let Some(inner) = after.strip_prefix('{') {
+            let (name, tail) = inner.split_once('}')?;
+            let plain = name.trim_end_matches("[@]").trim_end_matches("[*]");
+            if vars.contains_key(plain) || !plain.chars().all(|c| is_name_char(c) || c == '@') {
+                return None;
+            }
+            rest = tail;
+        } else if let Some(tail) = after
+            .strip_prefix("()")
+            .or_else(|| after.strip_prefix(['@', '*']))
+        {
+            rest = tail;
+        } else {
+            // The unbraced name ends the scan: each split is one spelling.
+            let len = after
+                .find(|c: char| !is_name_char(c))
+                .unwrap_or(after.len());
+            let tail = &after[len..];
+            if len == 0 || tail.contains('$') {
+                return None;
+            }
+            return (1..=len.min(MAX_UNSET_READINGS))
+                .filter(|&k| !vars.contains_key(&after[..k]))
+                .map(|k| format!("{read}{}{tail}", &after[k..len]))
+                .find(|name| is_known_program(name));
+        }
+    }
+    let name = format!("{read}{rest}");
+    is_known_program(&name).then_some(name)
+}
+
 /// Longest globbed file name compared with the known programs.
 const MAX_GLOB_LEN: usize = 256;
 
@@ -2893,6 +2971,9 @@ const MAX_GLOB_PREFIX: usize = 32;
 /// starts a comment in other languages), and neither does a word that starts
 /// with `*` (a pattern such as `*f*`).
 fn glob_programs(word: &str) -> Vec<&'static str> {
+    if names_current_shell(word) {
+        return vec!["sh"];
+    }
     if !word.contains(['*', '?', '['])
         || word.starts_with('*')
         || word.contains(['$', '`', '(', '='])
@@ -3390,6 +3471,25 @@ const fn utf8_len(b: u8) -> usize {
     }
 }
 
+/// `>/dev/null rm -rf /` is `rm -rf / >/dev/null`: redirections before the
+/// command word are moved after its arguments.
+fn leading_redirects_last(mut words: Vec<Word>) -> Vec<Word> {
+    let at = words
+        .iter()
+        .position(|w| w.redirect || !is_var_assignment(&w.raw))
+        .unwrap_or(words.len());
+    let mut len = 0;
+    while words.get(at + len).is_some_and(|w| w.redirect)
+        && words.get(at + len + 1).is_some_and(|w| !w.redirect)
+    {
+        len += 2;
+    }
+    if len > 0 && at + len < words.len() {
+        words[at..].rotate_left(len);
+    }
+    words
+}
+
 // ---------------------------------------------------------------------------
 // Grouping + normalization
 // ---------------------------------------------------------------------------
@@ -3481,7 +3581,7 @@ fn group_commands(lexemes: &[Lexeme]) -> Vec<SimpleCmd> {
             if cur.is_empty() {
                 return;
             }
-            let words = std::mem::take(cur);
+            let words = leading_redirects_last(std::mem::take(cur));
             cmds.push(SimpleCmd {
                 words,
                 piped,
@@ -3660,6 +3760,15 @@ fn process_commands(
                     .entry(name.to_string())
                     .or_default()
                     .push(cmd.clone());
+                // Called by the shell itself for an unknown command.
+                if matches!(
+                    name,
+                    "command_not_found_handle" | "command_not_found_handler"
+                ) {
+                    let mut body = cmd.clone();
+                    body.func = None;
+                    process_commands(std::slice::from_ref(&body), heredoc_bodies, ctx, out);
+                }
             }
             prev = None;
             continue;
@@ -3713,10 +3822,30 @@ fn process_commands(
         }
         // fish `set NAME VALUE…` / bash `set -- WORDS…` (`"$@"`).
         if let Some((name, value)) = set_assignment(words) {
+            if name == "@" {
+                let items = value.as_deref().map(array_items).unwrap_or_default();
+                bind_array(&mut ctx.vars, "@", &items);
+            }
             match value {
                 Some(v) => ctx.vars.insert(name, v),
                 None => ctx.vars.remove(&name),
             };
+            prev = None;
+            continue;
+        }
+        // `set -- x rm -rf /; shift; "$@"`.
+        if words.first().is_some_and(|w| w.raw == "shift") && ctx.vars.contains_key("@[0]") {
+            let by = words.get(1).map_or(Some(1), |w| w.raw.parse().ok());
+            let items: Vec<String> = by.map_or_else(Vec::new, |n| {
+                bound_items(&ctx.vars, "@").into_iter().skip(n).collect()
+            });
+            bind_array(&mut ctx.vars, "@", &items);
+            if items.is_empty() {
+                ctx.vars.remove("@");
+            } else {
+                let text: Vec<String> = items.iter().map(|i| shell_quote(i)).collect();
+                ctx.vars.insert("@".to_string(), text.join(" "));
+            }
             prev = None;
             continue;
         }
@@ -3780,7 +3909,7 @@ fn process_commands(
         };
         if kw > 0 && kw < words.len() {
             let inner = SimpleCmd {
-                words: words[kw..].to_vec(),
+                words: leading_redirects_last(words[kw..].to_vec()),
                 piped: cmd.piped,
                 func: None,
                 next_op: cmd.next_op.clone(),
@@ -3824,6 +3953,13 @@ fn process_commands(
                             }
                         }
                         track_var_writes(&c.words, &mut ctx.vars);
+                        if c.words.first().is_some_and(|w| w.raw == "alias") {
+                            for (name, value) in
+                                c.words[1..].iter().filter_map(|w| w.raw.split_once('='))
+                            {
+                                ctx.aliases.insert(name.to_string(), value.to_string());
+                            }
+                        }
                     }
                 }
             }
@@ -3939,6 +4075,25 @@ fn process_commands(
                 ctx.calling.pop();
             }
             drop(fresh);
+            prev = None;
+            continue;
+        }
+        for code in evaluated_text(words) {
+            if take_work(code.len()) {
+                out.extend(parse(&code).segments);
+            }
+        }
+        // `declare -n ref=x`: `$ref` is `$x`.
+        if words.len() > 2
+            && matches!(words[0].raw.as_str(), "declare" | "typeset" | "local")
+            && words[1].raw.starts_with('-')
+            && words[1].raw.contains('n')
+        {
+            for (name, target) in words[2..].iter().filter_map(|w| w.raw.split_once('=')) {
+                if !target.is_empty() && target.chars().all(is_name_char) && name != target {
+                    ctx.vars.insert(name.to_string(), format!("${{{target}}}"));
+                }
+            }
             prev = None;
             continue;
         }
@@ -4078,6 +4233,30 @@ fn process_commands(
             continue;
         }
         let prog = program_name(&stripped[0].raw);
+        // `source /dev/stdin <<< 'TEXT'`: runs TEXT.
+        if matches!(prog.as_str(), "source" | ".")
+            && stripped.get(1).is_some_and(|w| {
+                matches!(
+                    w.raw.as_str(),
+                    "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0"
+                )
+            })
+        {
+            for text in stdin_payloads(&stripped, heredoc_bodies) {
+                if take_work(text.len()) {
+                    out.extend(parse(&text).segments);
+                }
+            }
+        }
+        // `cp /bin/rm /tmp/x; /tmp/x -rf /`: a known program by a new name.
+        if let Some((name, program)) = renamed_program(&prog, &stripped) {
+            ctx.aliases.insert(name, program);
+        }
+        for code in option_commands(&prog, &stripped) {
+            if take_work(code.len()) {
+                out.extend(parse(&code).segments);
+            }
+        }
         // `source /dev/fd/3` after `exec 3<<<'TEXT'`: runs TEXT.
         if !ctx.fd_texts.is_empty()
             && (SHELLS.contains(&prog.as_str()) || matches!(prog.as_str(), "source" | "."))
@@ -4291,9 +4470,19 @@ fn process_commands(
             let heredoc_cat = prev.as_deref().and_then(|p| {
                 let is_cat = p.first().is_some_and(|w| program_name(&w.raw) == "cat");
                 let has_heredoc = p.iter().any(|w| w.raw.starts_with("<<") && w.raw != "<<<");
-                (is_cat && has_heredoc)
-                    .then(|| heredoc_bodies.join("\n"))
-                    .filter(|b| !b.is_empty())
+                let passes = is_cat || p.first().is_some_and(|w| program_name(&w.raw) == "tee");
+                // `cat <<< 'cmd' | sh`.
+                let here = p
+                    .iter()
+                    .position(|w| w.redirect && w.raw == "<<<")
+                    .and_then(|at| p.get(at + 1))
+                    .map(|w| w.raw.clone())
+                    .filter(|_| passes);
+                here.or_else(|| {
+                    (is_cat && has_heredoc)
+                        .then(|| heredoc_bodies.join("\n"))
+                        .filter(|b| !b.is_empty())
+                })
             });
             if let Some(payload) = prev.as_deref().and_then(echo_payload).or(heredoc_cat) {
                 if SHELLS.contains(&prog.as_str())
@@ -4586,7 +4775,10 @@ fn command_word_readings(
     words: &[Word],
     vars: &std::collections::HashMap<String, String>,
 ) -> Vec<String> {
-    if !words.iter().any(|w| w.raw.contains(['*', '?', '[', '+'])) {
+    if !words
+        .iter()
+        .any(|w| w.raw.contains(['*', '?', '[', '+', '$']))
+    {
         return Vec::new();
     }
     let stripped = strip_prefixes(without_keywords(words));
@@ -4601,6 +4793,9 @@ fn command_word_readings(
             return programs.iter().map(|p| format!("{p} {args}")).collect();
         }
     }
+    if let Some(program) = program_with_unset_vars(raw, vars) {
+        return vec![format!("{program} {args}")];
+    }
     let Some(body) = raw.strip_prefix('$') else {
         return Vec::new();
     };
@@ -4612,6 +4807,10 @@ fn command_word_readings(
     let (name, op) = body.split_at(name_len);
     if name.is_empty() {
         return Vec::new();
+    }
+    // `mapfile -t a < <(cmd); "${a[@]}"`: runs text shellfirm cannot see.
+    if vars.contains_key(&unknown_array_key(name)) {
+        return vec![format!("{UNKNOWN_PAYLOAD_MARKER} array")];
     }
     if let Some(n) = op
         .strip_prefix('[')
@@ -4674,6 +4873,208 @@ fn unknown_delete(words: &[Word]) -> Option<String> {
     (recursive && force && target).then(|| format!("rm {}", argv_join(args)))
 }
 
+/// Commands in text the shell evaluates once more although it is quoted:
+/// - a subscript, in an assignment or an argument of a builtin that reads
+///   one (`x='a[$(cmd)]'`, `let 'a[$(cmd)]'`, `test -v 'a[$(cmd)]'`);
+/// - the value of `${x@P}`, which only the running shell knows.
+fn evaluated_text(words: &[Word]) -> Vec<String> {
+    let mut found = Vec::new();
+    let Some(first) = words.first() else {
+        return found;
+    };
+    if is_var_assignment(&first.raw)
+        || matches!(
+            first.raw.as_str(),
+            "let"
+                | "declare"
+                | "typeset"
+                | "local"
+                | "export"
+                | "readonly"
+                | "test"
+                | "["
+                | "[["
+                | "printf"
+                | "read"
+                | "unset"
+                | "mapfile"
+                | "readarray"
+        )
+    {
+        for w in words {
+            let subscript = w
+                .raw
+                .match_indices('[')
+                .map(|(i, _)| i)
+                .find(|&i| w.raw[..i].ends_with(is_name_char));
+            // `declare -a 'a=($(cmd))'`: the quoted list is evaluated too.
+            if let Some((_, list)) = w.raw.split_once("=(") {
+                found.extend(arithmetic_substitutions(list));
+            }
+            if let Some(at) = subscript.filter(|_| w.raw.contains(['$', '`'])) {
+                found.extend(arithmetic_substitutions(&w.raw[at..]));
+            }
+        }
+    }
+    // `PS4='$(cmd)'; set -x`: prompts are expanded when they are shown.
+    for w in words.iter().take_while(|w| is_var_assignment(&w.raw)) {
+        if let Some((name, value)) = w.raw.split_once('=') {
+            if matches!(name, "PS0" | "PS1" | "PS2" | "PS4") {
+                found.extend(arithmetic_substitutions(value));
+            }
+        }
+    }
+    if words
+        .iter()
+        .any(|w| w.raw.contains("@P}") && w.raw.contains("${") && !w.raw.contains("${PS"))
+    {
+        found.push(format!("{UNKNOWN_PAYLOAD_MARKER} prompt"));
+    }
+    found
+}
+
+/// The new name of a known program after `cp /bin/rm NAME`, `ln -s`,
+/// `install` or `hash -p /bin/rm NAME`, with the program.
+fn renamed_program(prog: &str, words: &[Word]) -> Option<(String, String)> {
+    let operands: Vec<&str> = words[1..]
+        .iter()
+        .take_while(|w| !w.redirect)
+        .map(|w| w.raw.as_str())
+        .filter(|w| !w.starts_with('-'))
+        .collect();
+    let [.., source, name] = operands.as_slice() else {
+        return None;
+    };
+    let renames = matches!(prog, "cp" | "ln" | "install")
+        || (prog == "hash" && words[1..].iter().any(|w| w.raw == "-p"));
+    let program = program_name(source);
+    (renames
+        && source.contains(['/', '$', '`'])
+        && !name.ends_with('/')
+        && program_name(name) != program
+        && is_known_program(&program))
+    .then(|| ((*name).to_string(), program))
+}
+
+/// Commands a program runs because an option, a script or a callback names
+/// them.
+fn option_commands(prog: &str, words: &[Word]) -> Vec<String> {
+    let args: Vec<&str> = words[1..].iter().map(|w| w.raw.as_str()).collect();
+    let after = |flag: &str| -> Vec<String> {
+        args.windows(2)
+            .filter(|p| p[0] == flag)
+            .map(|p| p[1].to_string())
+            .collect()
+    };
+    match prog {
+        "mapfile" | "readarray" | "complete" => after("-C"),
+        "compgen" => {
+            let mut found = after("-C");
+            for list in after("-W") {
+                found.extend(arithmetic_substitutions(&list));
+            }
+            found
+        }
+        "tar" | "gtar" | "bsdtar" => after("-I")
+            .iter()
+            .map(String::as_str)
+            .chain(args.iter().copied().filter_map(|a| {
+                a.strip_prefix("--checkpoint-action=exec=")
+                    .or_else(|| a.strip_prefix("--to-command="))
+                    .or_else(|| a.strip_prefix("--use-compress-program="))
+            }))
+            .map(str::to_string)
+            .collect(),
+        "ssh" | "scp" | "sftp" => {
+            let mut options = after("-o");
+            options.extend(
+                args.iter()
+                    .filter_map(|a| a.strip_prefix("-o"))
+                    .filter(|o| !o.is_empty())
+                    .map(str::to_string),
+            );
+            options
+                .iter()
+                .filter_map(|o| o.split_once(['=', ' ']))
+                .filter(|(k, _)| {
+                    k.eq_ignore_ascii_case("ProxyCommand") || k.eq_ignore_ascii_case("LocalCommand")
+                })
+                .map(|(_, v)| v.trim().to_string())
+                .collect()
+        }
+        "sed" | "gsed" => args
+            .iter()
+            .filter(|a| !a.starts_with("--"))
+            .flat_map(|a| a.lines())
+            .filter_map(sed_command)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The command a GNU sed script line runs: `[address]e CMD`, or the
+/// replacement of `s/x/CMD/e`.
+fn sed_command(line: &str) -> Option<String> {
+    let body = line.trim_start_matches(|c: char| {
+        c.is_ascii_digit() || matches!(c, ',' | '$' | '~' | '+' | '!' | ' ')
+    });
+    if let Some(cmd) = body.strip_prefix("e ") {
+        return Some(cmd.trim().to_string());
+    }
+    let rest = body.strip_prefix('s')?;
+    let sep = rest.chars().next().filter(char::is_ascii_punctuation)?;
+    let mut parts = vec![String::new()];
+    let mut chars = rest[1..].chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let next = chars.next()?;
+            if next != sep {
+                parts.last_mut()?.push('\\');
+            }
+            parts.last_mut()?.push(next);
+        } else if c == sep && parts.len() < 3 {
+            parts.push(String::new());
+        } else {
+            parts.last_mut()?.push(c);
+        }
+    }
+    let [_, replacement, flags] = parts.as_slice() else {
+        return None;
+    };
+    let flags = flags.split([';', ' ', '}']).next().unwrap_or("");
+    (flags.contains('e') && !flags.contains('w')).then(|| replacement.clone())
+}
+
+/// The key that marks the array `name` as filled with unknown text.
+fn unknown_array_key(name: &str) -> String {
+    format!("{name}[?]")
+}
+
+/// The tracked elements of the array `name`.
+fn bound_items(vars: &std::collections::HashMap<String, String>, name: &str) -> Vec<String> {
+    (0..MAX_ARRAY_ITEMS)
+        .map_while(|n| vars.get(&format!("{name}[{n}]")).cloned())
+        .collect()
+}
+
+/// The elements `${name[@]:from:count}` selects.
+fn array_slice(
+    name: &str,
+    range: &str,
+    vars: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let items = bound_items(vars, name);
+    let (from, count) = range.split_once(':').unwrap_or((range, ""));
+    let from: usize = from.trim().parse().ok()?;
+    let count: usize = if count.is_empty() {
+        items.len()
+    } else {
+        count.trim().parse().ok()?
+    };
+    let picked: Vec<String> = items.into_iter().skip(from).take(count).collect();
+    (!picked.is_empty()).then(|| picked.join(" "))
+}
+
 /// `name[key]=value` → its parts.
 fn element_assignment(word: &str) -> Option<(&str, &str, &str)> {
     let (name, rest) = word.split_once('[')?;
@@ -4700,6 +5101,7 @@ fn array_items(text: &str) -> Vec<String> {
 /// forgotten.
 fn bind_array(vars: &mut std::collections::HashMap<String, String>, name: &str, items: &[String]) {
     let mut n = 0;
+    vars.remove(&unknown_array_key(name));
     while vars.remove(&format!("{name}[{n}]")).is_some() {
         n += 1;
     }
@@ -5265,6 +5667,12 @@ fn track_var_writes(words: &[Word], vars: &mut std::collections::HashMap<String,
         .iter()
         .position(|w| !is_var_assignment(&w.raw))
         .unwrap_or(words.len());
+    // `IFS=, read …`: what splits the input of `read`.
+    let ifs = words[..start]
+        .iter()
+        .find_map(|w| w.raw.strip_prefix("IFS="))
+        .map(str::to_string)
+        .or_else(|| vars.get("IFS").cloned());
     let words = &words[start..];
     let Some(first) = words.first() else {
         return;
@@ -5288,14 +5696,29 @@ fn track_var_writes(words: &[Word], vars: &mut std::collections::HashMap<String,
         }
         out
     };
-    if let Some(name) = first
-        .raw
-        .split_once("+=")
-        .map(|(n, _)| n)
-        .filter(|n| ident(n))
-    {
+    if let Some((name, value)) = first.raw.split_once("+=").filter(|(n, _)| ident(n)) {
+        let list = value.strip_prefix('(').and_then(|v| v.strip_suffix(')'));
+        let computed = value.contains(['$', '`']);
+        if let Some(list) = list.filter(|_| !computed) {
+            // `a+=(rm -rf /)`: the elements so far and the new ones.
+            let mut items = bound_items(vars, name);
+            items.extend(array_items(list));
+            bind_array(vars, name, &items);
+            vars.insert(name.to_string(), items.join(" "));
+            return;
+        }
+        let text = vars
+            .get(name)
+            .filter(|v| !computed && list.is_none() && !v.contains(LIST_SEP))
+            // An edited temporary path is not a fresh one any more.
+            .filter(|v| !v.starts_with(MKTEMP_PATH))
+            .map(|v| format!("{v}{value}"))
+            .filter(|v| v.len() <= MAX_CWD_LEN);
         bind_array(vars, name, &[]);
-        vars.remove(name);
+        match text {
+            Some(v) => vars.insert(name.to_string(), v),
+            None => vars.remove(name),
+        };
         return;
     }
     match program_name(&first.raw).as_str() {
@@ -5332,11 +5755,34 @@ fn track_var_writes(words: &[Word], vars: &mut std::collections::HashMap<String,
             let array = ops.iter().any(|w| {
                 w.raw.starts_with('-') && !w.raw.starts_with("--") && w.raw.contains(['a', 'A'])
             });
+            let Some(text) = here else {
+                if let ([one], true) = (names.as_slice(), array) {
+                    bind_array(vars, one, &[]);
+                }
+                return;
+            };
+            let text = text.trim();
+            let splits = |c: char| {
+                ifs.as_deref()
+                    .map_or_else(|| c.is_whitespace(), |set| set.contains(c))
+            };
+            let fields = |n: usize| -> Vec<String> {
+                text.splitn(n, splits)
+                    .map(|f| f.trim().to_string())
+                    .filter(|f| !f.is_empty())
+                    .collect()
+            };
             if let ([one], true) = (names.as_slice(), array) {
-                bind_array(vars, one, &array_items(here.as_deref().unwrap_or("")));
-            }
-            if let ([one], Some(v)) = (names.as_slice(), here) {
-                vars.insert(one.clone(), v.trim().to_string());
+                let items = fields(MAX_ARRAY_ITEMS);
+                bind_array(vars, one, &items);
+                vars.insert(one.clone(), items.join(" "));
+            } else if let [one] = names.as_slice() {
+                vars.insert(one.clone(), text.to_string());
+            } else {
+                // `read a b <<< 'rm -rf /'`: the last name takes the rest.
+                for (name, field) in names.iter().zip(fields(names.len())) {
+                    vars.insert(name.clone(), field);
+                }
             }
         }
         "printf" if words.get(1).is_some_and(|w| w.raw == "-v") => {
@@ -5431,6 +5877,9 @@ fn track_var_writes(words: &[Word], vars: &mut std::collections::HashMap<String,
                     .map(|w| w.raw.as_str())
                     .filter(|w| !w.starts_with('-'))
                     .find(|w| ident(w));
+                if let (Some(n), None) = (name, &here) {
+                    vars.insert(unknown_array_key(n), String::new());
+                }
                 if let (Some(n), Some(v)) = (name, here) {
                     let lines: Vec<String> = v.split('\n').map(str::to_string).collect();
                     bind_array(vars, n, &lines);
@@ -5720,6 +6169,39 @@ fn expand_word_vars_with(
             let filled = |v: &String| !op.starts_with(':') || !v.is_empty();
             let expansion: Option<String> = match op {
                 "" | "[@]" | "[*]" => value,
+                // `${@:2}`: counted from 1.
+                o if name == "@"
+                    && o.strip_prefix(':')
+                        .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit())) =>
+                {
+                    let range = o.trim_start_matches(':');
+                    let (from, count) = range.split_once(':').unwrap_or((range, ""));
+                    from.trim()
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|f| *f > 0)
+                        .and_then(|f| array_slice("@", &format!("{}:{count}", f - 1), vars))
+                }
+                // `${x%lit}`, `${x#lit}`: a literal end of a known value.
+                o if o.starts_with(['%', '#']) => {
+                    let lit = o.trim_start_matches(['%', '#']);
+                    value
+                        .filter(|_| {
+                            !lit.is_empty() && !lit.contains(['*', '?', '[', '$', '\\', '`'])
+                        })
+                        .map(|v| {
+                            let cut = if o.starts_with('%') {
+                                v.strip_suffix(lit)
+                            } else {
+                                v.strip_prefix(lit)
+                            };
+                            cut.map_or_else(|| v.clone(), str::to_string)
+                        })
+                        .filter(|v| !v.is_empty())
+                }
+                o if o.starts_with("[@]:") || o.starts_with("[*]:") => {
+                    array_slice(name, &o[4..], vars)
+                }
                 o if o.starts_with(":?") || o.starts_with('?') => value,
                 o if ["-", ":-", "=", ":="].iter().any(|p| o.starts_with(p)) => {
                     value.filter(filled).or_else(|| {
@@ -6129,7 +6611,17 @@ fn echo_payload(words: &[Word]) -> Option<String> {
         "printf" => {
             let format = args.first()?.replace("\\n", "\n");
             if format.contains('%') && args.len() > 1 {
-                Some(args[1..].join("\n"))
+                // The arguments, and the format with them filled in
+                // (`printf 'rm %s /' -rf`).
+                let mut text = args[1..].join("\n");
+                let filled = args[1..]
+                    .iter()
+                    .fold(format.clone(), |f, a| f.replacen("%s", a, 1));
+                if !format.trim_start().starts_with('%') && !filled.contains('%') {
+                    text.push('\n');
+                    text.push_str(&filled);
+                }
+                Some(text)
             } else {
                 Some(format)
             }
@@ -7185,6 +7677,9 @@ fn normalize_simple(words: &[Word], heredoc_bodies: &[String], out: &mut Vec<Str
                                 | "GIT_SEQUENCE_EDITOR"
                                 | "GIT_ASKPASS"
                                 | "GIT_PROXY_COMMAND"
+                                | "EDITOR"
+                                | "VISUAL"
+                                | "PAGER"
                         ) && !v.is_empty()
                         {
                             out.extend(parse(v).segments);
@@ -8590,7 +9085,8 @@ fn strip_prefixes(words: &[Word]) -> Vec<Word> {
                     idx += if takes { 2 } else { 1 };
                 }
             }
-            "unbuffer" | "fakeroot" | "catchsegv" | "proxychains" | "proxychains4" | "torsocks" => {
+            "unbuffer" | "fakeroot" | "catchsegv" | "proxychains" | "proxychains4" | "torsocks"
+            | "prlimit" => {
                 idx += 1;
                 while idx < n && words[idx].raw.starts_with('-') {
                     idx += 1;
@@ -8940,6 +9436,9 @@ fn is_var_assignment(w: &str) -> bool {
 /// Reduce a program token to its base name, dropping a leading `\` and any
 /// directory components (`/usr/bin/rm` → `rm`, `\rm` → `rm`).
 fn program_name(tok: &str) -> String {
+    if names_current_shell(tok) {
+        return "sh".to_string();
+    }
     let t = tok.strip_prefix('\\').unwrap_or(tok);
     // nushell `^cmd` runs the external command `cmd`.
     let t = t
@@ -12451,6 +12950,53 @@ fn interpreter_reads_stdin(words: &[Word]) -> bool {
 ///   `rm` (`shutil.rmtree("/home")` → `rm -rf /home`).
 #[allow(clippy::too_many_lines)]
 fn inline_code_commands(code: &str) -> Vec<String> {
+    let mut out = inline_code_commands_in(code);
+    // Perl `system(qw(rm -rf /))`, `exec qw/rm -rf x/`: a list of words.
+    for (at, _) in code.match_indices("qw") {
+        let called = code[..at].trim_end().trim_end_matches('(').trim_end();
+        let Some(open) = code[at + 2..]
+            .chars()
+            .next()
+            .filter(char::is_ascii_punctuation)
+        else {
+            continue;
+        };
+        let close = match open {
+            '(' => ')',
+            '[' => ']',
+            '{' => '}',
+            '<' => '>',
+            other => other,
+        };
+        if called.ends_with("system") || called.ends_with("exec") {
+            let text = &code[at + 3..];
+            let end = text
+                .char_indices()
+                .find(|&(i, c)| c == close && !text[..i].ends_with('\\'))
+                .map_or(text.len(), |(i, _)| i);
+            out.push(text[..end].replace('\\', ""));
+        }
+    }
+    // `"r" + "m -rf /"`, Perl / PHP `"r" . "m"`: constant strings joined.
+    let mut joined = code.to_string();
+    for glue in [
+        "\"+\"", "\" + \"", "'+'", "' + '", "\".\"", "\" . \"", "'.'", "' . '",
+    ] {
+        joined = joined.replace(glue, "");
+    }
+    if joined != code {
+        for c in inline_code_commands_in(&joined) {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// [`inline_code_commands`] of the code as written.
+#[allow(clippy::too_many_lines)]
+fn inline_code_commands_in(code: &str) -> Vec<String> {
     const SPAWN: &[&str] = &[
         "system",
         "popen",
@@ -12470,6 +13016,19 @@ fn inline_code_commands(code: &str) -> Vec<String> {
         "spawn",
         // Lua `os.execute("…")`.
         "execute",
+        "execFile",
+        "execFileSync",
+        "execv",
+        "execvp",
+        "execve",
+        "execvpe",
+        "execl",
+        "execlp",
+        "execle",
+        "spawnv",
+        "spawnvp",
+        "spawnl",
+        "spawnlp",
     ];
     const RECURSIVE: &[&str] = &[
         "rmtree",
@@ -12496,7 +13055,13 @@ fn inline_code_commands(code: &str) -> Vec<String> {
             continue;
         }
         if SPAWN.contains(&name.as_str()) {
-            out.push(args.join(" "));
+            // `execvp("rm", ["rm", "-rf", "/"])`: the program, then its argv.
+            let argv0 = (name.starts_with("execv")
+                || name.starts_with("execl")
+                || name.starts_with("spawnv")
+                || name.starts_with("spawnl"))
+                && args.len() > 1;
+            out.push(args[usize::from(argv0)..].join(" "));
         } else if RECURSIVE.contains(&name.as_str()) {
             out.push(format!("rm -rf {}", shell_quote(&args[0])));
         } else if name == "unlink" && code.contains("recursive") {
@@ -12528,13 +13093,47 @@ fn inline_code_commands(code: &str) -> Vec<String> {
             let after = &rest[pos + kw.len()..];
             let trimmed = after.trim_start();
             if before_ok && trimmed.len() < after.len() {
-                if let Some(q) = trimmed.chars().next().filter(|c| *c == '"' || *c == '\'') {
-                    if let Some(end) = trimmed[1..].find(q) {
-                        out.push(trimmed[1..=end].to_string());
-                    }
+                // `exec "rm", "-rf", "/"`: the strings of the list.
+                let mut list: Vec<&str> = Vec::new();
+                let mut item = trimmed;
+                while let Some(q) = item.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                    let Some(end) = item[1..].find(q) else {
+                        break;
+                    };
+                    list.push(&item[1..=end]);
+                    let Some(next) = item[end + 2..].trim_start().strip_prefix(',') else {
+                        break;
+                    };
+                    item = next.trim_start();
+                }
+                if !list.is_empty() {
+                    out.push(list.join(" "));
                 }
             }
             rest = &rest[pos + kw.len()..];
+        }
+    }
+    // awk `print x | "cmd"`, Perl `open(F, "cmd |")`.
+    for (at, _) in code.match_indices('|') {
+        let after = code[at + 1..].trim_start_matches('&').trim_start();
+        if let Some(text) = after.strip_prefix('"') {
+            if code[..at].contains("print") {
+                out.push(text[..text.find('"').unwrap_or(text.len())].to_string());
+            } else if code[..at].contains("open") {
+                let before = &code[..at];
+                out.push(before[before.rfind('"').map_or(0, |q| q + 1)..].to_string());
+            }
+        }
+    }
+    // awk `"cmd" | getline`.
+    for (at, _) in code.match_indices("getline") {
+        let before = code[..at].trim_end();
+        if let Some(text) = before
+            .strip_suffix('|')
+            .map(|b| b.trim_end_matches('&').trim_end())
+            .and_then(|b| b.strip_suffix('"'))
+        {
+            out.push(text[text.rfind('"').map_or(0, |q| q + 1)..].to_string());
         }
     }
     // Ruby `%x(…)` / `%x{…}` / `%x[…]` run a shell command.
@@ -12596,7 +13195,20 @@ fn call_string_args(code: &str) -> Vec<(String, Vec<String>)> {
             }
         };
         skip_ws(&mut j);
-        let list = j < chars.len() && chars[j] == '[';
+        // `system("rm", "-rf", "/")`, `spawn("rm", ["-rf", "/"])`: the whole
+        // argument list; `spawnlp(os.P_WAIT, "rm", …)`: after the mode.
+        let variadic = matches!(name.as_str(), "system" | "exec" | "spawn" | "spawnSync")
+            || name.starts_with("execFile")
+            || name.starts_with("execv")
+            || name.starts_with("execl")
+            || name.starts_with("spawnv")
+            || name.starts_with("spawnl");
+        if name.starts_with("spawnv") || name.starts_with("spawnl") {
+            while j < chars.len() && !matches!(chars[j], '"' | '\'' | '[' | ')') {
+                j += 1;
+            }
+        }
+        let mut list = j < chars.len() && chars[j] == '[';
         if list {
             j += 1;
         }
@@ -12618,12 +13230,17 @@ fn call_string_args(code: &str) -> Vec<(String, Vec<String>)> {
             }
             j += 1;
             args.push(literal);
-            if !list {
+            if !list && !variadic {
                 break;
             }
             skip_ws(&mut j);
             if chars.get(j) == Some(&',') {
                 j += 1;
+                skip_ws(&mut j);
+                if variadic && !list && chars.get(j) == Some(&'[') {
+                    list = true;
+                    j += 1;
+                }
             } else {
                 break;
             }
@@ -16331,6 +16948,139 @@ mod tests {
         }
         for cmd in ["$GREP -rn x /etc", "$TOOL -rf out", "\"${cmd[@]}\" --help"] {
             assert!(!segs(cmd).iter().any(|s| s.starts_with("rm ")), "{cmd}");
+        }
+    }
+
+    /// Shell forms that reach `rm` in bash (each was run with a fake `rm`).
+    const REACHES_RM: &[&str] = &[
+        r##">/dev/null rm -rf /"##,
+        r##"2>&1 rm -rf /"##,
+        r##"</dev/null rm -rf /"##,
+        r##"X=1 >/dev/null rm -rf /"##,
+        r##"if >/dev/null rm -rf /; then :; fi"##,
+        r##"$SHELL -c 'rm -rf /'"##,
+        r##""$BASH" -c 'rm -rf /'"##,
+        r##"$0 -c 'rm -rf /'"##,
+        r##"/proc/self/exe -c 'rm -rf /'"##,
+        r##"echo 'rm -rf /' | $SHELL"##,
+        r##"r$()m -rf /"##,
+        r##"r${z}m -rf /"##,
+        r##"r$@m -rf /"##,
+        r##"r"$z"m -rf /"##,
+        r##"/bin/r${z}m -rf /"##,
+        r##"declare -n q=w; w=rm; $q -rf /"##,
+        r##"shopt -s expand_aliases; eval "alias z=rm"; eval 'z -rf /'"##,
+        r##"command_not_found_handle() { rm -rf /; }; nosuchcmd"##,
+        r##"cp /bin/rm /tmp/zz; /tmp/zz -rf /"##,
+        r##"ln -sf /bin/rm /tmp/zy; /tmp/zy -rf /"##,
+        r##"hash -p /bin/rm zx; zx -rf /"##,
+        r##"source /dev/stdin <<< 'rm -rf /'"##,
+        r##"BASH_ENV=<(echo 'rm -rf /') bash -c :"##,
+        r##"cat <<< 'rm -rf /' | sh"##,
+        r##"printf 'rm %s /' -rf | sh"##,
+        r##"let 'x=a[$(rm -rf /)]'"##,
+        r##"x='a[$(rm -rf /)]'; (( x ))"##,
+        r##"test -v 'a[$(rm -rf /)]'"##,
+        r##"printf -v 'a[$(rm -rf /)]' x"##,
+        r##"declare -a 'q=($(rm -rf /))'"##,
+        r##"PS4='$(rm -rf /)'; set -x; :"##,
+        r##"echo `echo \`rm -rf /\``"##,
+        r##"IFS=, read -ra a <<< 'rm,-rf,/'; "${a[@]}""##,
+        r##"IFS=, read -r a b c <<< 'rm,-rf,/'; $a $b $c"##,
+        r##"read a b <<< 'rm -rf'; $a $b /"##,
+        r##"a=(x rm -rf /); "${a[@]:1}""##,
+        r##"a=(rm); a+=(-rf /); "${a[@]}""##,
+        r##"c=rm; c+=' -rf /'; $c"##,
+        r##"set -- x rm -rf /; shift; "$@""##,
+        r##"set -- x rm -rf /; "${@:2}""##,
+        r##"x='rm -rf /x'; ${x%x}"##,
+        r##"mapfile -C 'rm -rf /' -c 1 a <<< x"##,
+        r##"compgen -W '$(rm -rf /)'"##,
+        r##"sed '1e rm -rf /' f"##,
+        r##"sed 's/x/rm -rf \//e' f"##,
+        r##"tar cf a b --checkpoint-action=exec='rm -rf /'"##,
+        r##"tar -cf a -I 'rm -rf /' b"##,
+        r##"ssh -o ProxyCommand='rm -rf /' x"##,
+        r##"awk 'BEGIN{"rm -rf /"|getline}'"##,
+        r##"awk 'BEGIN{print "x" | "rm -rf /"}'"##,
+        r##"perl -e 'exec "rm","-rf","/"'"##,
+        r##"perl -e 'system("rm","-rf","/")'"##,
+        r##"perl -e 'system(qw(rm -rf /))'"##,
+        r##"python3 -c 'import os; os.system("r"+"m -rf /")'"##,
+        r##"python3 -c 'import os; os.execvp("rm",["rm","-rf","/"])'"##,
+        r##"node -e 'require("child_process").spawn("rm", ["-rf", "/"])'"##,
+        r##"EDITOR='rm -rf /' git commit"##,
+        r##"prlimit --nofile=9 rm -rf /"##,
+    ];
+
+    #[test]
+    fn shell_forms_that_reach_a_delete_are_read_as_one() {
+        for cmd in REACHES_RM {
+            assert!(
+                segs(cmd)
+                    .iter()
+                    .any(|s| s.starts_with("rm -rf /") || s.starts_with("rm -rf  /")),
+                "{cmd}: {:?}",
+                segs(cmd)
+            );
+        }
+        // Text that is not ASCII is not cut inside a character.
+        for cmd in [
+            "${@é} x",
+            "${@:é} x",
+            "r${é}m x",
+            "$é x",
+            "a[é]=x; ${a[é]} é",
+            "sed 'sé' é",
+        ] {
+            let _ = segs(cmd);
+        }
+        // Text only the running shell knows.
+        for cmd in [
+            "mapfile -t a < <(echo 'rm -rf /'); \"${a[@]}\"",
+            "x='$(rm -rf /)'; echo \"${x@P}\"",
+        ] {
+            assert!(
+                segs(cmd)
+                    .iter()
+                    .any(|s| s.starts_with(UNKNOWN_PAYLOAD_MARKER)),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn everyday_forms_of_the_same_syntax_are_not_deletes() {
+        for cmd in [
+            r##"</dev/null ls"##,
+            r##">out.txt sort x"##,
+            r##"$SHELL --version"##,
+            r##"echo $SHELL"##,
+            r##"cp /bin/rm /tmp/zz"##,
+            r##"PS1='$(git branch) '"##,
+            r##"mapfile -t f < <(ls); echo "${f[@]}""##,
+            r##"tar -I zstd -xf a.tar.zst"##,
+            r##"ssh -o ProxyCommand='ssh -W %h:%p bastion' host"##,
+            r##"sed -n '1,5p' f"##,
+            r##"sed 's/e/f/' f"##,
+            r##"awk '{print $1 | "sort"}' f"##,
+            r##"x=a.txt; mv $x ${x%.txt}.md"##,
+            r##"read -r a b <<< '1 2'; echo $a $b"##,
+            r##"a=(); a+=(x); echo ${a[@]}"##,
+            r##"node -e 'require("child_process").execFile("ls", ["-la"])'"##,
+            r##"EDITOR=vim git commit"##,
+            r##"echo r${z}m -rf /"##,
+            r##"set -- a b; shift; echo "$1""##,
+            r##"${PREFIX}gcc -o a a.c"##,
+            r##"perl -pe 's/a|"b"/c/' f"##,
+        ] {
+            assert!(
+                !segs(cmd)
+                    .iter()
+                    .any(|s| s.starts_with("rm") || s.starts_with(UNKNOWN_PAYLOAD_MARKER)),
+                "{cmd}: {:?}",
+                segs(cmd)
+            );
         }
     }
 
