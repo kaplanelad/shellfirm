@@ -1,5 +1,20 @@
 ## Unreleased
 
+Security fix: risky commands the shell builds from a glob, a parameter
+default, arithmetic or an array were not checked. Please upgrade.
+
+- **Command names written as a glob.** `/usr/bin/r[m] -rf /` is read as the
+  program it names, also after `sudo` or inside `bash -c`.
+- **Commands inside arithmetic.** `echo $((1 + $(rm -rf /)))` runs the inner
+  command, so it is checked.
+- **Empty variables and alternate values.** `x=; ${x:-rm} -rf /` and
+  `${x:+rm} -rf /` are read the way the shell expands them.
+- **Array elements.** `${a[0]}` is followed for `a=(…)`, `a[0]=…`, `mapfile`,
+  `readarray` and `read -a`.
+- **Unknown command names.** `$x -rf /`, where only the running shell knows
+  `x`, is treated as a delete when its arguments force a recursive delete of
+  an absolute, home or current directory path.
+
 ## 0.4.4
 
 Bug fix for fish on macOS: functions and aliases called without arguments

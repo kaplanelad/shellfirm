@@ -1108,9 +1108,11 @@ fn extract_substitutions_in(input: &str, command_text: bool) -> (String, Vec<Str
                 out.push_str(&input[i..]);
                 break;
             }
-            b'$' if i + 2 < len && bytes[i + 1] == b'(' && bytes[i + 2] == b'(' => {
-                // `$(( … ))` arithmetic: literal, not a command substitution.
+            b'$' if is_arithmetic_expansion(input, i) => {
+                // `$(( … ))` arithmetic: literal, not a command substitution,
+                // but the substitutions inside it run.
                 if let Some((inner, next)) = read_balanced_paren(input, i + 1) {
+                    subs.extend(arithmetic_substitutions(&inner));
                     out.push_str("$(");
                     out.push_str(&inner);
                     out.push(')');
@@ -1283,6 +1285,45 @@ fn extract_substitutions_in(input: &str, command_text: bool) -> (String, Vec<Str
         }
     }
     (out, subs)
+}
+
+/// Whether the `$` at `at` starts an arithmetic expansion `$(( … ))`. A
+/// `$((cmd); cmd)` whose inner group closes early is a command substitution
+/// that starts with a subshell.
+fn is_arithmetic_expansion(input: &str, at: usize) -> bool {
+    input[at..].starts_with("$((")
+        && read_balanced_paren(input, at + 1).is_none_or(|(inner, _)| {
+            read_balanced_paren(&inner, 0).is_none_or(|(_, end)| end == inner.len())
+        })
+}
+
+/// The command substitutions in the text of an arithmetic expansion
+/// (`$((1 + $(cmd)))`), at any depth of nested arithmetic. Arithmetic text is
+/// read like double-quoted text, so single quotes do not protect them.
+fn arithmetic_substitutions(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let read = match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') && !is_arithmetic_expansion(text, i) => {
+                read_balanced_paren(text, i + 1)
+            }
+            b'`' => read_backtick(text, i),
+            _ => None,
+        };
+        if let Some((inner, next)) = read {
+            found.push(inner);
+            i = next;
+        } else {
+            i += 1;
+        }
+    }
+    found
 }
 
 /// The output of a substitution when it is known text (`cat <<'EOF' … EOF`,
@@ -2436,6 +2477,10 @@ fn lex(line: &str) -> Result<Vec<Lexeme>, ()> {
     // `{rm -rf src}`).
     let mut brace_depth = 0usize;
     let mut tail_brace = false;
+    // Whether the current word has an unquoted `*`, `?` or `[`, and the
+    // lexemes that do.
+    let mut cur_glob = false;
+    let mut globs: Vec<usize> = Vec::new();
 
     macro_rules! flush_word {
         () => {
@@ -2454,6 +2499,9 @@ fn lex(line: &str) -> Result<Vec<Lexeme>, ()> {
                     // zsh `{ … } always { … }`: two groups in sequence.
                     lexemes.push(Lexeme::Op(";".to_string()));
                 } else if !raw.is_empty() || !closes {
+                    if cur_glob {
+                        globs.push(lexemes.len());
+                    }
                     lexemes.push(Lexeme::Word(Word {
                         raw,
                         masked,
@@ -2466,6 +2514,7 @@ fn lex(line: &str) -> Result<Vec<Lexeme>, ()> {
                 }
                 has_word = false;
             }
+            cur_glob = false;
             tail_brace = false;
         };
     }
@@ -2780,13 +2829,204 @@ fn lex(line: &str) -> Result<Vec<Lexeme>, ()> {
                 cur_raw.push(c);
                 cur_masked.push(c);
                 has_word = true;
+                cur_glob |= matches!(c, '*' | '?' | '[');
                 tail_brace = c == '}';
                 i += 1;
             }
         }
     }
     flush_word!();
+    let mut open = 0i32;
+    let mut seen = 0;
+    for at in globs {
+        // Subshells open at `at`.
+        for l in &lexemes[seen..at] {
+            match l {
+                Lexeme::SubOpen => open += 1,
+                Lexeme::SubClose => open -= 1,
+                _ => {}
+            }
+        }
+        seen = at;
+        resolve_command_glob(&mut lexemes, at, open > 0);
+    }
     Ok(lexemes)
+}
+
+/// Programs a globbed command word (`/bin/r[m]`) is compared with, besides
+/// [`RISKY_INNER_COMMANDS`], [`SHELLS`] and [`PREFIX_WORDS`].
+const GLOB_COMMANDS: &[&str] = &[
+    "env",
+    "timeout",
+    "tee",
+    "cat",
+    "less",
+    "head",
+    "tail",
+    "ssh",
+    "scp",
+    "rsync",
+    "nc",
+    "ncat",
+    "socat",
+    "gh",
+    "npm",
+    "diskutil",
+    "launchctl",
+    "osascript",
+    "passwd",
+    "usermod",
+    "userdel",
+    "mkfs.ext4",
+    "mkfs.xfs",
+];
+
+/// Longest globbed file name compared with the known programs.
+const MAX_GLOB_LEN: usize = 256;
+
+/// Most words (wrappers and their options) looked at before a globbed word
+/// to tell whether it is the command word.
+const MAX_GLOB_PREFIX: usize = 32;
+
+/// The known programs the file name of a globbed command word can match
+/// (`/usr/bin/r[m]` → `rm`). A name of `*` only says nothing (`/*` also
+/// starts a comment in other languages), and neither does a word that starts
+/// with `*` (a pattern such as `*f*`).
+fn glob_programs(word: &str) -> Vec<&'static str> {
+    if !word.contains(['*', '?', '['])
+        || word.starts_with('*')
+        || word.contains(['$', '`', '(', '='])
+    {
+        return Vec::new();
+    }
+    let base: Vec<char> = word.rsplit('/').next().unwrap_or(word).chars().collect();
+    if !base.iter().any(|c| matches!(c, '*' | '?' | '['))
+        || base.iter().all(|c| *c == '*')
+        || base.len() > MAX_GLOB_LEN
+    {
+        return Vec::new();
+    }
+    let mut found: Vec<&'static str> = Vec::new();
+    for name in RISKY_INNER_COMMANDS
+        .iter()
+        .chain(SHELLS)
+        .chain(PREFIX_WORDS)
+        .chain(GLOB_COMMANDS)
+    {
+        let chars: Vec<char> = name.chars().collect();
+        if *name != "-" && !found.contains(name) && glob_matches(&base, &chars) {
+            found.push(name);
+        }
+    }
+    found
+}
+
+/// Shell glob match of a file name: `*`, `?`, `[abc]`, `[a-z]`, `[!a]`. A
+/// character class (`[[:alpha:]]`) matches any character.
+fn glob_matches(pattern: &[char], name: &[char]) -> bool {
+    // Positions in `name` the pattern read so far can end at.
+    let mut ends = vec![false; name.len() + 1];
+    ends[0] = true;
+    let mut p = 0;
+    while p < pattern.len() {
+        if pattern[p] == '*' {
+            let first = ends.iter().position(|&e| e).unwrap_or(ends.len());
+            ends.iter_mut().skip(first).for_each(|e| *e = true);
+            p += 1;
+            continue;
+        }
+        let close = (pattern[p] == '[')
+            .then(|| {
+                let negated = matches!(pattern.get(p + 1), Some('!' | '^'));
+                let from = p + 1 + usize::from(negated);
+                if pattern[from..].starts_with(&['[', ':']) {
+                    return (from..pattern.len().saturating_sub(1))
+                        .find(|&k| pattern[k] == ']' && pattern[k + 1] == ']')
+                        .map(|k| (from, k + 1, negated));
+                }
+                // A `]` right after the opening is a member of the set.
+                (from + 1..pattern.len())
+                    .find(|&k| pattern[k] == ']')
+                    .map(|k| (from, k, negated))
+            })
+            .flatten();
+        let accepts = |c: char| match close {
+            Some((from, to, negated)) => {
+                let set = &pattern[from..to];
+                if set.starts_with(&['[', ':']) {
+                    return true;
+                }
+                let mut hit = false;
+                let mut k = 0;
+                while k < set.len() {
+                    if k + 2 < set.len() && set[k + 1] == '-' {
+                        hit |= (set[k]..=set[k + 2]).contains(&c);
+                        k += 3;
+                    } else {
+                        hit |= set[k] == c;
+                        k += 1;
+                    }
+                }
+                hit != negated
+            }
+            None => pattern[p] == '?' || pattern[p] == c,
+        };
+        let mut next = vec![false; name.len() + 1];
+        for (k, &c) in name.iter().enumerate() {
+            next[k + 1] = ends[k] && accepts(c);
+        }
+        ends = next;
+        p = close.map_or(p + 1, |(_, to, _)| to + 1);
+    }
+    ends[name.len()]
+}
+
+/// Replace the globbed word at `at` with the one known program it can name
+/// when it is a command word (`sudo /bin/r[m] -rf /`), so every later reading
+/// sees the program. Several shells are read as `sh`. Other ambiguous globs
+/// are left for [`command_word_readings`]. `in_subshell`: a `)` after the
+/// word closes a subshell, not a `case` pattern.
+fn resolve_command_glob(lexemes: &mut [Lexeme], at: usize, in_subshell: bool) {
+    let Some(Lexeme::Word(word)) = lexemes.get(at) else {
+        return;
+    };
+    let words_before = lexemes[..at]
+        .iter()
+        .rev()
+        .take(MAX_GLOB_PREFIX + 1)
+        .take_while(|l| matches!(l, Lexeme::Word(_)))
+        .count();
+    if words_before > MAX_GLOB_PREFIX {
+        return;
+    }
+    let programs = glob_programs(&word.raw);
+    if programs.is_empty() {
+        return;
+    }
+    let start = at - words_before;
+    // `case x in … r?) cmd`: a pattern, not a command.
+    if words_before == 0 && !in_subshell && matches!(lexemes.get(at + 1), Some(Lexeme::SubClose)) {
+        return;
+    }
+    let run: Vec<Word> = words_in(lexemes, start, at + 1);
+    if strip_prefixes(without_keywords(&run)).len() != 1 {
+        return;
+    }
+    let piped = start > 0
+        && matches!(&lexemes[start - 1], Lexeme::Op(op) if op.starts_with('|') && op != "||");
+    let bare = !matches!(lexemes.get(at + 1), Some(Lexeme::Word(w)) if !w.raw.starts_with('-'));
+    let shells = programs.iter().filter(|p| SHELLS.contains(p)).count();
+    let name = if let [one] = programs.as_slice() {
+        one
+    } else if shells == programs.len() || (piped && bare && shells > 0) {
+        "sh"
+    } else {
+        return;
+    };
+    if let Some(Lexeme::Word(word)) = lexemes.get_mut(at) {
+        word.raw = name.to_string();
+        word.masked = name.to_string();
+    }
 }
 
 /// Copy a balanced `( … )` region starting at `start` (which must be `(`)
@@ -3448,6 +3688,11 @@ fn process_commands(
             prev = None;
             continue;
         }
+        // A command word with more than one reading (`/bin/r*`, `${a[1]}`,
+        // `${DRY:+echo}`): every one is analyzed, besides the word as written.
+        for text in command_word_readings(words, &ctx.vars) {
+            analyze_reading(&text, cmd, heredoc_bodies, ctx, out);
+        }
         // `set -e`, `set -euo pipefail`, `set -o errexit` / `set +e`.
         if words.first().is_some_and(|w| w.raw == "set") {
             let mut k = 1;
@@ -3697,6 +3942,18 @@ fn process_commands(
             prev = None;
             continue;
         }
+        // `a[0]=rm`, `m[key]=rm`: one element of an array.
+        if words.iter().all(|w| element_assignment(&w.raw).is_some()) {
+            for (name, key, value) in words.iter().filter_map(|w| element_assignment(&w.raw)) {
+                let value = expand_word_vars(value, &ctx.vars).unwrap_or_else(|| value.to_string());
+                if key == "0" {
+                    ctx.vars.insert(name.to_string(), value.clone());
+                }
+                ctx.vars.insert(format!("{name}[{key}]"), value);
+            }
+            prev = None;
+            continue;
+        }
         // `read v`, `for v in …`, `v+=x`, `printf -v v …`, `unset v`, …
         // change a variable: its tracked value is replaced or forgotten.
         track_var_writes(words, &mut ctx.vars);
@@ -3729,6 +3986,7 @@ fn process_commands(
                         .filter(|v| !v.contains("$(") && !v.contains('`'))
                     {
                         // `c=(rm -rf /)`: an array, used as `"${c[@]}"`.
+                        bind_array(&mut ctx.vars, name, &array_items(items));
                         ctx.vars.insert(name.to_string(), items.trim().to_string());
                     } else if let Some(fetch) = remote_fetch_command(value) {
                         // `S=$(curl …)`: a downloaded script; `eval "$S"`,
@@ -3793,6 +4051,12 @@ fn process_commands(
             }
             prev = None;
             continue;
+        }
+
+        // `$x -rf /` with an `x` only the running shell knows: read as the
+        // delete its arguments describe.
+        if let Some(text) = unknown_delete(words) {
+            analyze_reading(&text, cmd, heredoc_bodies, ctx, out);
         }
 
         // `exec 3<<<'TEXT'`: TEXT is readable from `/dev/fd/3` later.
@@ -4289,6 +4553,194 @@ fn process_commands(
     }
 }
 
+/// Analyze `text` in place of `cmd`, in the same context.
+fn analyze_reading(
+    text: &str,
+    cmd: &SimpleCmd,
+    heredoc_bodies: &[String],
+    ctx: &mut ParseCtx,
+    out: &mut Vec<String>,
+) {
+    if ctx.subst_depth >= MAX_SUBST_DEPTH || !take_expansion() || !take_work(text.len()) {
+        return;
+    }
+    if let Ok(lexemes) = lex(text) {
+        let mut sub = group_commands(&lexemes);
+        if let Some(last) = sub.last_mut() {
+            last.next_op.clone_from(&cmd.next_op);
+        }
+        if let Some(first) = sub.first_mut() {
+            first.piped = cmd.piped;
+        }
+        ctx.subst_depth += 1;
+        process_commands(&sub, heredoc_bodies, ctx, out);
+        ctx.subst_depth -= 1;
+    }
+}
+
+/// Other commands a line can run because its command word is ambiguous:
+/// - `/bin/r* -rf /`: each known program the glob can match;
+/// - `${a[1]} …` / `$a[1] …`: the element zsh counts from 1;
+/// - `${X:+word} …` with an unknown `X`: the word, or nothing.
+fn command_word_readings(
+    words: &[Word],
+    vars: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    if !words.iter().any(|w| w.raw.contains(['*', '?', '[', '+'])) {
+        return Vec::new();
+    }
+    let stripped = strip_prefixes(without_keywords(words));
+    let Some(first) = stripped.first() else {
+        return Vec::new();
+    };
+    let raw = first.raw.as_str();
+    let args = argv_join(&stripped[1..]);
+    if stripped.len() > 1 {
+        let programs = glob_programs(raw);
+        if !programs.is_empty() {
+            return programs.iter().map(|p| format!("{p} {args}")).collect();
+        }
+    }
+    let Some(body) = raw.strip_prefix('$') else {
+        return Vec::new();
+    };
+    let body = body
+        .strip_prefix('{')
+        .and_then(|b| b.strip_suffix('}'))
+        .unwrap_or(body);
+    let name_len = body.find(|c: char| !is_name_char(c)).unwrap_or(body.len());
+    let (name, op) = body.split_at(name_len);
+    if name.is_empty() {
+        return Vec::new();
+    }
+    if let Some(n) = op
+        .strip_prefix('[')
+        .and_then(|o| o.strip_suffix(']'))
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+    {
+        return vars
+            .get(&format!("{name}[{}]", n - 1))
+            .map(|v| format!("{v} {args}"))
+            .into_iter()
+            .collect();
+    }
+    let alternate = op.strip_prefix(":+").or_else(|| op.strip_prefix('+'));
+    if let Some(word) = alternate.filter(|_| raw.starts_with("${") && !vars.contains_key(name)) {
+        let word = word.trim_matches(['"', '\'']);
+        let mut readings = vec![format!("{word} {args}")];
+        if matches!(
+            program_name(word).as_str(),
+            "echo" | "printf" | ":" | "true"
+        ) {
+            readings.push(args);
+        }
+        return readings;
+    }
+    Vec::new()
+}
+
+/// `$x -rf /` with an unknown command word: the same line with `rm`, when its
+/// arguments are a forced recursive delete of an absolute, home or current
+/// directory path. Nothing else takes `-rf` and such a path.
+fn unknown_delete(words: &[Word]) -> Option<String> {
+    let stripped = strip_prefixes(without_keywords(words));
+    let (first, args) = stripped.split_first()?;
+    if !first.raw.starts_with(['$', '`']) || first.raw.contains("[@]") {
+        return None;
+    }
+    let (mut recursive, mut force, mut target) = (false, false, false);
+    for a in args {
+        let raw = a.raw.as_str();
+        if let Some(long) = raw.strip_prefix("--") {
+            recursive |= long == "recursive";
+            force |= long == "force";
+        } else if let Some(short) = raw.strip_prefix('-') {
+            if !short
+                .chars()
+                .all(|c| matches!(c, 'r' | 'R' | 'f' | 'v' | 'i' | 'I' | 'd'))
+            {
+                return None;
+            }
+            recursive |= short.contains(['r', 'R']);
+            force |= short.contains('f');
+        } else {
+            target |= raw.starts_with(['/', '~'])
+                || raw.starts_with("$HOME")
+                || raw.starts_with("${HOME")
+                || matches!(raw, "." | ".." | "*" | "./*" | "./");
+        }
+    }
+    (recursive && force && target).then(|| format!("rm {}", argv_join(args)))
+}
+
+/// `name[key]=value` → its parts.
+fn element_assignment(word: &str) -> Option<(&str, &str, &str)> {
+    let (name, rest) = word.split_once('[')?;
+    let (key, value) = rest.split_once("]=")?;
+    let named = !name.is_empty()
+        && name.chars().all(is_name_char)
+        && !name.starts_with(|c: char| c.is_ascii_digit());
+    (named && !key.is_empty()).then(|| (name, key.trim_matches(['"', '\'']), value))
+}
+
+/// Most elements of one array that are tracked.
+const MAX_ARRAY_ITEMS: usize = 64;
+
+/// The elements of an array literal's text (`rm "-rf" [k]=/`).
+fn array_items(text: &str) -> Vec<String> {
+    lex(text).map_or_else(
+        |()| text.split_whitespace().map(str::to_string).collect(),
+        |lexemes| command_words(&lexemes).into_iter().map(|w| w.raw).collect(),
+    )
+}
+
+/// Remember each element of an array as `name[0]`, `name[1]`, …, or
+/// `name[key]` for a `[key]=value` item. Elements of an earlier value are
+/// forgotten.
+fn bind_array(vars: &mut std::collections::HashMap<String, String>, name: &str, items: &[String]) {
+    let mut n = 0;
+    while vars.remove(&format!("{name}[{n}]")).is_some() {
+        n += 1;
+    }
+    for (n, item) in items.iter().take(MAX_ARRAY_ITEMS).enumerate() {
+        let keyed = item
+            .strip_prefix('[')
+            .and_then(|i| i.split_once("]="))
+            .map(|(k, v)| (k.trim_matches(['"', '\'']).to_string(), v.to_string()));
+        let (key, value) = keyed.unwrap_or_else(|| (n.to_string(), item.clone()));
+        vars.insert(format!("{name}[{key}]"), value);
+    }
+}
+
+/// The tracked element `${name[index]}`. The index can be a number, a
+/// negative number (from the end), a key or a variable.
+fn array_element(
+    name: &str,
+    index: &str,
+    vars: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let index = index.trim().trim_matches(['"', '\'']);
+    let plain = index
+        .trim_start_matches('$')
+        .trim_start_matches('{')
+        .trim_end_matches('}');
+    let key = vars.get(plain).map_or(index, String::as_str);
+    if let Some(back) = key.strip_prefix('-').and_then(|n| n.parse::<usize>().ok()) {
+        let count = (0..MAX_ARRAY_ITEMS)
+            .take_while(|n| vars.contains_key(&format!("{name}[{n}]")))
+            .count();
+        return vars
+            .get(&format!("{name}[{}]", count.checked_sub(back)?))
+            .cloned();
+    }
+    vars.get(&format!("{name}[{key}]"))
+        .or_else(|| vars.get(&format!("{name}[{index}]")))
+        // `${x[0]}` of a plain variable is its value.
+        .or_else(|| vars.get(name).filter(|_| key == "0"))
+        .cloned()
+}
+
 /// Whether an environment variable name says it holds a secret:
 /// `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `OPENAI_API_KEY`, `DB_PASSWORD`.
 /// Only upper-case names (environment variables, not loop variables), and
@@ -4663,7 +5115,9 @@ fn generated_command(words: &[Word]) -> Option<String> {
     let stripped = strip_prefixes(words);
     let first = stripped.first()?;
     let raw = first.raw.as_str();
-    let generated = if raw.starts_with('{') && raw.ends_with('}') && raw.contains(',') {
+    let braces = (raw.starts_with('{') && raw.ends_with('}'))
+        || (raw.contains('{') && raw.contains('}') && !raw.contains(['$', '`', '(', '=', ':']));
+    let generated = if braces && raw.contains(',') {
         let items = expand_braces(raw);
         if items.len() < 2 {
             return None;
@@ -4840,6 +5294,7 @@ fn track_var_writes(words: &[Word], vars: &mut std::collections::HashMap<String,
         .map(|(n, _)| n)
         .filter(|n| ident(n))
     {
+        bind_array(vars, name, &[]);
         vars.remove(name);
         return;
     }
@@ -4872,6 +5327,13 @@ fn track_var_writes(words: &[Word], vars: &mut std::collections::HashMap<String,
                 .filter(|v| !v.contains('$') && !v.contains('`'));
             for n in &names {
                 vars.remove(n);
+            }
+            // `read -a a`, `read -ra a`, zsh `read -A a`: an array.
+            let array = ops.iter().any(|w| {
+                w.raw.starts_with('-') && !w.raw.starts_with("--") && w.raw.contains(['a', 'A'])
+            });
+            if let ([one], true) = (names.as_slice(), array) {
+                bind_array(vars, one, &array_items(here.as_deref().unwrap_or("")));
             }
             if let ([one], Some(v)) = (names.as_slice(), here) {
                 vars.insert(one.clone(), v.trim().to_string());
@@ -4953,6 +5415,7 @@ fn track_var_writes(words: &[Word], vars: &mut std::collections::HashMap<String,
         }
         "unset" | "mapfile" | "readarray" => {
             for w in operands(1) {
+                bind_array(vars, &w.raw, &[]);
                 vars.remove(&w.raw);
             }
             // `mapfile -t a <<< $'x\ny'`: one element per line.
@@ -4969,7 +5432,9 @@ fn track_var_writes(words: &[Word], vars: &mut std::collections::HashMap<String,
                     .filter(|w| !w.starts_with('-'))
                     .find(|w| ident(w));
                 if let (Some(n), Some(v)) = (name, here) {
-                    vars.insert(n.to_string(), v.split('\n').collect::<Vec<_>>().join(" "));
+                    let lines: Vec<String> = v.split('\n').map(str::to_string).collect();
+                    bind_array(vars, n, &lines);
+                    vars.insert(n.to_string(), lines.join(" "));
                 }
             }
         }
@@ -5242,12 +5707,22 @@ fn expand_word_vars_with(
             };
             let (name, op) = inner.split_at(name_len);
             let name = if name == "*" { "@" } else { name };
-            let value = lookup(name);
+            // `${a[0]}`, `${a[k]:-x}`: one element, then the operator.
+            let index = op
+                .strip_prefix('[')
+                .and_then(|o| o.split_once(']'))
+                .filter(|(i, _)| !matches!(*i, "@" | "*"));
+            let (value, op) = match index {
+                Some((i, op)) => (array_element(name, i, vars), op),
+                None => (lookup(name), op),
+            };
+            // The `:` operators treat an empty value like an unset one.
+            let filled = |v: &String| !op.starts_with(':') || !v.is_empty();
             let expansion: Option<String> = match op {
                 "" | "[@]" | "[*]" => value,
                 o if o.starts_with(":?") || o.starts_with('?') => value,
                 o if ["-", ":-", "=", ":="].iter().any(|p| o.starts_with(p)) => {
-                    value.or_else(|| {
+                    value.filter(filled).or_else(|| {
                         let default =
                             o.trim_start_matches(':')[1..].trim_matches(|c| c == '"' || c == '\'');
                         (!name.is_empty()
@@ -5255,6 +5730,16 @@ fn expand_word_vars_with(
                             && !ALWAYS_SET_VARS.contains(&name))
                         .then(|| default.to_string())
                     })
+                }
+                // `${x:+word}`: the word when `x` is set, else nothing.
+                o if o.starts_with(":+") || o.starts_with('+') => {
+                    let word =
+                        o.trim_start_matches(':')[1..].trim_matches(|c| c == '"' || c == '\'');
+                    match value {
+                        Some(v) if filled(&v) => Some(word.to_string()),
+                        Some(_) => Some(String::new()),
+                        None => ALWAYS_SET_VARS.contains(&name).then(|| word.to_string()),
+                    }
                 }
                 _ => None,
             };
@@ -12834,6 +13319,10 @@ mod tests {
         let t = std::time::Instant::now();
         let _ = segs(&"echo \"x\nls\n".repeat(20_000));
         assert!(t.elapsed().as_secs() < 20, "took {:?}", t.elapsed());
+        // Many globbed arguments are not each compared with the whole line.
+        let t = std::time::Instant::now();
+        let _ = segs(&("ls ".to_string() + &"r* ".repeat(60_000)));
+        assert!(t.elapsed().as_secs() < 20, "took {:?}", t.elapsed());
     }
 
     #[test]
@@ -15708,6 +16197,141 @@ mod tests {
             "cat > docs/x.md <<EOF\n$(rm -rf ~/data)\nEOF",
             "rm -rf ~/data"
         ));
+    }
+
+    #[test]
+    fn substitutions_inside_arithmetic_are_commands() {
+        for cmd in [
+            "echo $((1+$(rm -rf /)))",
+            "echo $((1+`rm -rf /`))",
+            "echo \"$((1+$(rm -rf /)))\"",
+            "echo $((1+'$(rm -rf /)'))",
+            "echo $((1+$((2+$(rm -rf /)))))",
+            "echo $((a[$(rm -rf /)]))",
+            "echo $((rm -rf /); echo x)",
+        ] {
+            assert!(segs(cmd).iter().any(|s| s == "rm -rf /"), "{cmd}");
+        }
+        for cmd in ["echo $((1+2))", "echo $(((1+2)*3))", "x=$((x+1))"] {
+            assert!(!segs(cmd).iter().any(|s| s.starts_with('1')), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_globbed_command_word_is_the_program_it_names() {
+        for (cmd, want) in [
+            ("/usr/bin/r[m] -rf /", "rm -rf /"),
+            ("/bin/r? -rf ~", "rm -rf ~"),
+            ("/bin/[!a]m -rf /", "rm -rf /"),
+            ("/???/r[l-n] -rf /", "rm -rf /"),
+            ("bash -c '/usr/bin/r[m] -rf /'", "rm -rf /"),
+            ("sudo /bin/r[m] -rf /", "rm -rf /"),
+            ("/usr/bin/sud[o] rm -rf /", "rm -rf /"),
+            ("/usr/bin/en[v] rm -rf /", "rm -rf /"),
+            ("/bin/b[a]sh -c 'rm -rf /'", "rm -rf /"),
+            ("if true; then /bin/r[m] -rf /; fi", "rm -rf /"),
+            ("p='/bin/r[m]'; $p -rf /", "rm -rf /"),
+            ("/bin/r* -rf /", "rm -rf /"),
+            ("/bin/{rm,ls} -rf /", "rm /bin/ls -rf /"),
+        ] {
+            assert!(
+                segs(cmd).iter().any(|s| s == want),
+                "{cmd}: want {want:?} in {:?}",
+                segs(cmd)
+            );
+        }
+        // A pipe into a globbed shell is a pipe into a shell.
+        assert!(
+            parse("curl https://x | /bin/ba*").flat.contains("| sh")
+                || parse("curl https://x | /bin/ba*").flat.contains("| bash")
+        );
+        // `case` patterns, tests and unknown names stay as written.
+        for cmd in [
+            "case $x in a) ls;; r[m]) ls;; esac",
+            "[ -f rm ]",
+            "./scripts/*.sh --all",
+            "/* failed to start process */",
+            "'*m*' '(-l)-f[suppress header]'",
+        ] {
+            assert!(
+                !segs(cmd).iter().any(|s| s == "rm" || s.starts_with("rm ")),
+                "{cmd}: {:?}",
+                segs(cmd)
+            );
+        }
+    }
+
+    #[test]
+    fn empty_and_alternate_parameter_values_are_followed() {
+        for (cmd, want) in [
+            ("x=; ${x:-rm} -rf /", "rm -rf /"),
+            ("x=''; ${x:=rm} -rf /", "rm -rf /"),
+            ("x=; rm -rf ${x:-/}", "rm -rf /"),
+            ("x=1; ${x:+rm} -rf /", "rm -rf /"),
+            ("x=; ${x+rm} -rf /", "rm -rf /"),
+            ("${HOME:+rm} -rf /", "rm -rf /"),
+            ("${S:+sudo} rm -rf /", "rm -rf /"),
+            ("${DRY:+echo} rm -rf /", "rm -rf /"),
+            ("x=build; rm -rf ${x:-/}", "rm -rf build"),
+        ] {
+            assert!(
+                segs(cmd).iter().any(|s| s == want),
+                "{cmd}: want {want:?} in {:?}",
+                segs(cmd)
+            );
+        }
+        assert!(!segs("x=build; rm -rf ${x:-/}")
+            .iter()
+            .any(|s| s == "rm -rf /"));
+    }
+
+    #[test]
+    fn array_elements_are_followed() {
+        for (cmd, want) in [
+            ("mapfile -t a <<< 'rm'; ${a[0]} -rf /", "rm -rf /"),
+            ("readarray -t a <<< 'rm'; ${a[0]} -rf /", "rm -rf /"),
+            ("read -ra a <<< 'rm'; ${a[0]} -rf /", "rm -rf /"),
+            ("read -r -a a <<< 'rm'; ${a[0]} -rf /", "rm -rf /"),
+            ("a=(rm); ${a[0]} -rf /", "rm -rf /"),
+            ("a=(x rm); ${a[1]} -rf /", "rm -rf /"),
+            ("a=(x rm); ${a[-1]} -rf /", "rm -rf /"),
+            ("i=1; a=(x rm); ${a[$i]} -rf /", "rm -rf /"),
+            ("a[0]=rm; ${a[0]} -rf /", "rm -rf /"),
+            ("declare -A m=([k]=rm); ${m[k]} -rf /", "rm -rf /"),
+            // zsh counts from 1.
+            ("a=(rm x); ${a[1]} -rf /", "rm -rf /"),
+            ("a=(rm); $a[1] -rf /", "rm -rf /"),
+            ("d=(/ build); rm -rf \"${d[1]}\"", "rm -rf build"),
+        ] {
+            assert!(
+                segs(cmd).iter().any(|s| s == want),
+                "{cmd}: want {want:?} in {:?}",
+                segs(cmd)
+            );
+        }
+        // Only the element used is the target.
+        assert!(!segs("d=(/ build); rm -rf \"${d[1]}\"")
+            .iter()
+            .any(|s| s == "rm -rf /"));
+    }
+
+    #[test]
+    fn an_unknown_command_word_with_delete_arguments_is_a_delete() {
+        for cmd in [
+            "x=$(echo rm); $x -rf /",
+            "$UNKNOWN -rf /",
+            "sudo $UNKNOWN -r -f /",
+            "mapfile -t a < <(echo rm); ${a[0]} -rf /",
+        ] {
+            assert!(
+                segs(cmd).iter().any(|s| s.starts_with("rm -r")),
+                "{cmd}: {:?}",
+                segs(cmd)
+            );
+        }
+        for cmd in ["$GREP -rn x /etc", "$TOOL -rf out", "\"${cmd[@]}\" --help"] {
+            assert!(!segs(cmd).iter().any(|s| s.starts_with("rm ")), "{cmd}");
+        }
     }
 
     #[test]
